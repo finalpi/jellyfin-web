@@ -1,3 +1,5 @@
+import { getSubtitleApi } from '@jellyfin/sdk/lib/utils/api/subtitle-api';
+import { getSystemApi } from '@jellyfin/sdk/lib/utils/api/system-api';
 import debounce from 'lodash-es/debounce';
 import Screenfull from 'screenfull';
 
@@ -26,7 +28,6 @@ import {
     destroyCastPlayer,
     getCrossOriginValue,
     enableHlsJsPlayerForCodecs,
-    applySrc,
     resetSrc,
     playWithPromise,
     onEndedInternal,
@@ -34,6 +35,7 @@ import {
     seekOnPlaybackStart,
     onErrorInternal,
     handleHlsJsMediaError,
+    requireHlsPlayer,
     getSavedVolume,
     isValidDuration,
     getBufferedRanges
@@ -119,16 +121,6 @@ function enableNativeTrackSupport(mediaSource, track) {
     }
 
     return true;
-}
-
-function requireHlsPlayer(callback) {
-    import('hls.js/dist/hls.js').then(({ default: hls }) => {
-        hls.DefaultConfig.lowLatencyMode = false;
-        hls.DefaultConfig.backBufferLength = Infinity;
-        hls.DefaultConfig.liveBackBufferLength = 90;
-        window.Hls = hls;
-        callback();
-    });
 }
 
 function getMediaStreamVideoTracks(mediaSource) {
@@ -471,21 +463,15 @@ export class HtmlVideoPlayer {
 
             console.debug(`prefetching hls playlist: ${hlsPlaylistUrl}`);
 
-            return ServerConnections.getApiClient(item.ServerId).ajax({
-
-                type: 'GET',
-                url: hlsPlaylistUrl
-
-            }).then(function () {
-                console.debug(`completed prefetching hls playlist: ${hlsPlaylistUrl}`);
-
-                loading.hide();
-                streamInfo.url = hlsPlaylistUrl;
-            }, function () {
-                console.error(`error prefetching hls playlist: ${hlsPlaylistUrl}`);
-
-                loading.hide();
-            });
+            return ServerConnections.getApi(item.ServerId).axiosInstance.get(hlsPlaylistUrl)
+                .then(() => {
+                    console.debug(`completed prefetching hls playlist: ${hlsPlaylistUrl}`);
+                    streamInfo.url = hlsPlaylistUrl;
+                })
+                .catch(() => {
+                    console.error(`error prefetching hls playlist: ${hlsPlaylistUrl}`);
+                })
+                .finally(loading.hide);
         } else {
             return Promise.resolve();
         }
@@ -541,41 +527,40 @@ export class HtmlVideoPlayer {
     /**
      * @private
      */
-    setSrcWithHlsJs(elem, options, url) {
+    async setSrcWithHlsJs(elem, options, url) {
+        const Hls = await requireHlsPlayer();
+        const includeCorsCredentials = await getIncludeCorsCredentials();
+
         return new Promise((resolve, reject) => {
-            requireHlsPlayer(async () => {
-                let maxBufferLength = 30;
+            let maxBufferLength = 30;
 
-                // Some browsers cannot handle huge fragments in high bitrate.
-                // This issue usually happens when using HWA encoders with a high bitrate setting.
-                // Limit the BufferLength to 6s, it works fine when playing 4k 120Mbps over HLS on chrome.
-                // https://github.com/video-dev/hls.js/issues/876
-                if ((browser.chrome || browser.edgeChromium || browser.firefox) && playbackManager.getMaxStreamingBitrate(this) >= 25000000) {
-                    maxBufferLength = 6;
+            // Some browsers cannot handle huge fragments in high bitrate.
+            // This issue usually happens when using HWA encoders with a high bitrate setting.
+            // Limit the BufferLength to 6s, it works fine when playing 4k 120Mbps over HLS on chrome.
+            // https://github.com/video-dev/hls.js/issues/876
+            if ((browser.chrome || browser.edgeChromium || browser.firefox) && playbackManager.getMaxStreamingBitrate(this) >= 25000000) {
+                maxBufferLength = 6;
+            }
+
+            const hls = new Hls({
+                startPosition: options.playerStartPositionTicks / 10000000,
+                manifestLoadingTimeOut: 20000,
+                maxBufferLength,
+                maxMaxBufferLength: maxBufferLength,
+                videoPreference: { preferHDR: true },
+                xhrSetup(xhr) {
+                    xhr.withCredentials = includeCorsCredentials;
                 }
-
-                const includeCorsCredentials = await getIncludeCorsCredentials();
-
-                const hls = new Hls({
-                    startPosition: options.playerStartPositionTicks / 10000000,
-                    manifestLoadingTimeOut: 20000,
-                    maxBufferLength: maxBufferLength,
-                    maxMaxBufferLength: maxBufferLength,
-                    videoPreference: { preferHDR: true },
-                    xhrSetup(xhr) {
-                        xhr.withCredentials = includeCorsCredentials;
-                    }
-                });
-                hls.loadSource(url);
-                hls.attachMedia(elem);
-
-                bindEventsToHlsPlayer(this, hls, elem, this.onError, resolve, reject);
-
-                this._hlsPlayer = hls;
-
-                // This is needed in setCurrentTrackElement
-                this.#currentSrc = url;
             });
+            hls.loadSource(url);
+            hls.attachMedia(elem);
+
+            bindEventsToHlsPlayer(this, hls, elem, this.onError, resolve, reject);
+
+            this._hlsPlayer = hls;
+
+            // This is needed in setCurrentTrackElement
+            this.#currentSrc = url;
         });
     }
 
@@ -649,11 +634,9 @@ export class HtmlVideoPlayer {
                 elem.crossOrigin = 'use-credentials';
             }
 
-            return applySrc(elem, val, options).then(() => {
-                this.#currentSrc = val;
-
-                return playWithPromise(elem, this.onError);
-            });
+            elem.src = val;
+            this.#currentSrc = val;
+            return playWithPromise(elem, this.onError);
         }
     }
 
@@ -976,6 +959,7 @@ export class HtmlVideoPlayer {
             videoElement.removeEventListener('click', this.onClick);
             videoElement.removeEventListener('dblclick', this.onDblClick);
             videoElement.removeEventListener('waiting', this.onWaiting);
+            videoElement.removeEventListener('canplay', this.onCanPlay);
             videoElement.removeEventListener('error', this.onError); // bound in htmlMediaHelper
 
             resetSrc(videoElement);
@@ -1178,6 +1162,10 @@ export class HtmlVideoPlayer {
         Events.trigger(this, 'waiting');
     };
 
+    onCanPlay = () => {
+        Events.trigger(this, 'canplay');
+    };
+
     /**
      * @private
      * @param e {Event} The event received from the `<video>` element
@@ -1318,22 +1306,7 @@ export class HtmlVideoPlayer {
     /**
      * @private
      */
-    fetchSubtitlesUwp(track) {
-        return Windows.Storage.StorageFile.getFileFromPathAsync(track.Path).then(function (storageFile) {
-            return Windows.Storage.FileIO.readTextAsync(storageFile);
-        }).then(function (text) {
-            return JSON.parse(text);
-        });
-    }
-
-    /**
-     * @private
-     */
     async fetchSubtitles(track, item) {
-        if (window.Windows && itemHelper.isLocalItem(item)) {
-            return this.fetchSubtitlesUwp(track, item);
-        }
-
         this.incrementFetchQueue();
         try {
             const response = await fetch(getTextTrackUrl(track, item, '.js'));
@@ -1388,16 +1361,13 @@ export class HtmlVideoPlayer {
         const supportedFonts = ['application/vnd.ms-opentype', 'application/x-truetype-font', 'font/otf', 'font/ttf', 'font/woff', 'font/woff2'];
         const availableFonts = [];
         const attachments = this._currentPlayOptions.mediaSource.MediaAttachments || [];
-        const apiClient = ServerConnections.getApiClient(item);
+        const api = ServerConnections.getApi(item.ServerId);
         attachments.forEach(i => {
             // we only require font files and ignore embedded media attachments like covers as there are cases where ffmpeg fails to extract those
             if (supportedFonts.includes(i.MimeType)) {
                 // embedded font url
-                availableFonts.push(apiClient.getUrl(i.DeliveryUrl));
+                availableFonts.push(api.getUri(i.DeliveryUrl));
             }
-        });
-        const fallbackFontList = apiClient.getUrl('/FallbackFont/Fonts', {
-            ApiKey: apiClient.accessToken()
         });
         const htmlVideoPlayer = this;
         import('@jellyfin/libass-wasm').then(({ default: SubtitlesOctopus }) => {
@@ -1436,7 +1406,7 @@ export class HtmlVideoPlayer {
             };
 
             Promise.all([
-                apiClient.getNamedConfiguration('encoding'),
+                getSystemApi(api).getNamedConfiguration({ key: 'encoding' }).then(({ data }) => data),
                 // Worker in Tizen 5 doesn't resolve relative path with async request
                 resolveUrl(options.workerUrl),
                 resolveUrl(options.legacyWorkerUrl)
@@ -1445,12 +1415,12 @@ export class HtmlVideoPlayer {
                 options.legacyWorkerUrl = legacyWorkerUrl;
 
                 if (config.EnableFallbackFont) {
-                    apiClient.getJSON(fallbackFontList).then((fontFiles = []) => {
+                    getSubtitleApi(api).getFallbackFontList().then(({ data: fontFiles = [] }) => {
                         fontFiles.forEach(font => {
-                            const fontUrl = apiClient.getUrl(`/FallbackFont/Fonts/${encodeURIComponent(font.Name)}`, {
-                                ApiKey: apiClient.accessToken()
-                            });
-                            availableFonts.push(fontUrl);
+                            availableFonts.push(api.getUri(
+                                `/FallbackFont/Fonts/${encodeURIComponent(font.Name)}`,
+                                { ApiKey: api.accessToken }
+                            ));
                         });
                         this.#currentAssRenderer = new SubtitlesOctopus(options);
                     });
@@ -1851,6 +1821,7 @@ export class HtmlVideoPlayer {
                 videoElement.addEventListener('click', this.onClick);
                 videoElement.addEventListener('dblclick', this.onDblClick);
                 videoElement.addEventListener('waiting', this.onWaiting);
+                videoElement.addEventListener('canplay', this.onCanPlay);
                 if (options.backdropUrl) {
                     videoElement.poster = options.backdropUrl;
                 }
@@ -1955,10 +1926,6 @@ export class HtmlVideoPlayer {
         if (
             // Check non-standard Safari PiP support
             typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture') && typeof video.webkitSetPresentationMode === 'function'
-            // Check non-standard Windows PiP support
-            || (window.Windows
-                && Windows.UI.ViewManagement.ApplicationView.getForCurrentView()
-                    .isViewModeSupported(Windows.UI.ViewManagement.ApplicationViewMode.compactOverlay))
             // Check standard PiP support
             || document.pictureInPictureEnabled
         ) {
@@ -2041,13 +2008,6 @@ export class HtmlVideoPlayer {
                 } else {
                     document.exitPictureInPicture().catch(HtmlVideoPlayer.onPictureInPictureError);
                 }
-            }
-        } else if (window.Windows) {
-            this.isPip = isEnabled;
-            if (isEnabled) {
-                Windows.UI.ViewManagement.ApplicationView.getForCurrentView().tryEnterViewModeAsync(Windows.UI.ViewManagement.ApplicationViewMode.compactOverlay);
-            } else {
-                Windows.UI.ViewManagement.ApplicationView.getForCurrentView().tryEnterViewModeAsync(Windows.UI.ViewManagement.ApplicationViewMode.default);
             }
         } else if (video?.webkitSupportsPresentationMode && typeof video.webkitSetPresentationMode === 'function') {
             video.webkitSetPresentationMode(isEnabled ? 'picture-in-picture' : 'inline');
@@ -2387,17 +2347,9 @@ export class HtmlVideoPlayer {
         }
 
         if (mediaElement.getVideoPlaybackQuality) {
-            const playbackQuality = mediaElement.getVideoPlaybackQuality();
-            const droppedVideoFrames = playbackQuality.droppedVideoFrames || 0;
-            const corruptedVideoFrames = playbackQuality.corruptedVideoFrames || 0;
-
-            const qualityInfos = [];
-            qualityInfos.push(droppedVideoFrames);
-            qualityInfos.push(corruptedVideoFrames);
-
             videoCategory.stats.push({
                 label: globalize.translate('LabelPlaybackQuality'),
-                value: qualityInfos.join(' / ')
+                value: mediaElement.getVideoPlaybackQuality().droppedVideoFrames
             });
         }
 
